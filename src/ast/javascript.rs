@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, Query, QueryCursor};
@@ -46,6 +46,22 @@ pub fn analyze(parser: &mut Parser, source: &str) -> Vec<AstFinding> {
 
     // P014: Find dense String.fromCharCode usage (deobfuscation routines)
     find_deobfuscation_patterns(&tree, source_bytes, &mut findings);
+
+    // Detect Reflect.apply/construct with dangerous function arguments
+    find_dangerous_reflect(&tree, source_bytes, &mut findings);
+
+    // Detect chained calls: require('child_process').exec('cmd')
+    find_chained_require_calls(&tree, source_bytes, &mut findings);
+
+    // Detect eval() with non-literal arguments (P001)
+    find_eval_calls(&tree, source_bytes, &mut findings);
+
+    // Const propagation: resolve cross-line string assignments and detect
+    // bracket-access calls like obj[variable]() where variable resolves to a dangerous name
+    let const_table = build_const_table(&tree, source_bytes);
+    if !const_table.is_empty() {
+        find_const_propagated_dangers(&tree, source_bytes, &const_table, &mut findings);
+    }
 
     findings
 }
@@ -117,6 +133,208 @@ fn find_dangerous_imports(tree: &tree_sitter::Tree, source: &[u8]) -> HashSet<St
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Query: process.mainModule.require('child_process')
+    // This is an alternative way to access require() that bypasses normal import tracking
+    let mainmodule_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (member_expression
+            object: (member_expression
+              object: (identifier) @proc
+              property: (property_identifier) @mm)
+            property: (property_identifier) @req)
+          arguments: (arguments
+            (string (string_fragment) @module))
+          (#eq? @proc "process")
+          (#eq? @mm "mainModule")
+          (#eq? @req "require"))
+        "#,
+    );
+
+    if let Ok(query) = mainmodule_query {
+        let module_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "module")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            if let Some(cap) = m.captures.iter().find(|c| c.index as usize == module_idx) {
+                let module_name = cap.node.utf8_text(source).unwrap_or("");
+                if DANGEROUS_MODULES.contains(&module_name) {
+                    // Walk up from the string_fragment → string → arguments → call_expression
+                    // → variable_declarator to find the assigned name
+                    let mut node = cap.node;
+                    while let Some(parent) = node.parent() {
+                        if parent.kind() == "variable_declarator" {
+                            if let Some(name_node) = parent.child_by_field_name("name") {
+                                if name_node.kind() == "identifier" {
+                                    if let Ok(name) = name_node.utf8_text(source) {
+                                        aliases.insert(name.to_string());
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        node = parent;
+                    }
+                }
+            }
+        }
+    }
+
+    // Query: global.require('child_process') / globalThis.require('child_process')
+    // E03: attacker aliases require via global object to bypass import tracking
+    let global_require_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (member_expression
+            object: (identifier) @obj
+            property: (property_identifier) @req)
+          arguments: (arguments
+            (string (string_fragment) @module))
+          (#match? @obj "^(global|globalThis|window)$")
+          (#eq? @req "require"))
+        "#,
+    );
+
+    if let Ok(query) = global_require_query {
+        let module_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "module")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            if let Some(cap) = m.captures.iter().find(|c| c.index as usize == module_idx) {
+                let module_name = cap.node.utf8_text(source).unwrap_or("");
+                if DANGEROUS_MODULES.contains(&module_name) {
+                    let mut node = cap.node;
+                    while let Some(parent) = node.parent() {
+                        if parent.kind() == "variable_declarator" {
+                            if let Some(name_node) = parent.child_by_field_name("name") {
+                                if name_node.kind() == "identifier" {
+                                    if let Ok(name) = name_node.utf8_text(source) {
+                                        aliases.insert(name.to_string());
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        node = parent;
+                    }
+                }
+            }
+        }
+    }
+
+    // Also detect: const r = global.require; r('child_process') — alias for require itself
+    // If someone assigns global.require to a variable, track that variable as an alias
+    // and when called with a dangerous module, add the result to aliases
+    let require_alias_query = Query::new(
+        &tree.language(),
+        r#"
+        (variable_declarator
+          name: (identifier) @alias
+          value: (member_expression
+            object: (identifier) @obj
+            property: (property_identifier) @prop)
+          (#match? @obj "^(global|globalThis|module)$")
+          (#eq? @prop "require"))
+        "#,
+    );
+
+    let mut require_aliases: HashSet<String> = HashSet::new();
+    if let Ok(query) = require_alias_query {
+        let alias_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "alias")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            if let Some(cap) = m.captures.iter().find(|c| c.index as usize == alias_idx) {
+                if let Ok(name) = cap.node.utf8_text(source) {
+                    require_aliases.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    // Now find calls like r('child_process') where r is a require alias
+    if !require_aliases.is_empty() {
+        let call_query = Query::new(
+            &tree.language(),
+            r#"
+            (call_expression
+              function: (identifier) @fn
+              arguments: (arguments
+                (string (string_fragment) @module)))
+            "#,
+        );
+
+        if let Ok(query) = call_query {
+            let fn_idx = query
+                .capture_names()
+                .iter()
+                .position(|n| *n == "fn")
+                .unwrap();
+            let module_idx = query
+                .capture_names()
+                .iter()
+                .position(|n| *n == "module")
+                .unwrap();
+
+            let mut cursor = QueryCursor::new();
+            let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+            while let Some(m) = matches.next() {
+                let fn_cap = m.captures.iter().find(|c| c.index as usize == fn_idx);
+                let mod_cap = m.captures.iter().find(|c| c.index as usize == module_idx);
+                let (Some(fn_cap), Some(mod_cap)) = (fn_cap, mod_cap) else {
+                    continue;
+                };
+
+                let fn_name = fn_cap.node.utf8_text(source).unwrap_or("");
+                if !require_aliases.contains(fn_name) {
+                    continue;
+                }
+
+                let module_name = mod_cap.node.utf8_text(source).unwrap_or("");
+                if !DANGEROUS_MODULES.contains(&module_name) {
+                    continue;
+                }
+
+                // The call r('child_process') returns the module — track the assigned variable
+                let mut node = fn_cap.node;
+                while let Some(parent) = node.parent() {
+                    if parent.kind() == "variable_declarator" {
+                        if let Some(name_node) = parent.child_by_field_name("name") {
+                            if name_node.kind() == "identifier" {
+                                if let Ok(name) = name_node.utf8_text(source) {
+                                    aliases.insert(name.to_string());
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    node = parent;
                 }
             }
         }
@@ -340,6 +558,79 @@ fn find_dangerous_calls(
             });
         }
     }
+
+    // Query 3: require('child_process').exec(args) — chained call without variable assignment
+    // E.g., inside Object.defineProperty getters or inline expressions
+    let chained_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (member_expression
+            object: (call_expression
+              function: (identifier) @req_fn
+              arguments: (arguments
+                (string (string_fragment) @module)))
+            property: (property_identifier) @method)
+          arguments: (arguments) @args
+          (#eq? @req_fn "require"))
+        "#,
+    );
+
+    if let Ok(query) = chained_query {
+        let module_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "module")
+            .unwrap();
+        let method_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "method")
+            .unwrap();
+        let args_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "args")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let module_cap = m.captures.iter().find(|c| c.index as usize == module_idx);
+            let method_cap = m.captures.iter().find(|c| c.index as usize == method_idx);
+            let args_cap = m.captures.iter().find(|c| c.index as usize == args_idx);
+            let (Some(module_cap), Some(method_cap), Some(args_cap)) =
+                (module_cap, method_cap, args_cap)
+            else {
+                continue;
+            };
+
+            let module_name = module_cap.node.utf8_text(source).unwrap_or("");
+            if !DANGEROUS_MODULES.contains(&module_name) {
+                continue;
+            }
+
+            let method_text = method_cap.node.utf8_text(source).unwrap_or("");
+            if !DANGEROUS_METHODS.contains(&method_text) {
+                continue;
+            }
+
+            let severity = classify_arg_severity(&args_cap.node, source);
+            let line = method_cap.node.start_position().row + 1;
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P001".into(),
+                severity,
+                confidence: Confidence::High,
+                message: format!(
+                    "require('{module_name}').{method_text}() — chained call with {} argument",
+                    severity_arg_label(&severity)
+                ),
+                line,
+            });
+        }
+    }
 }
 
 /// Classify severity based on the first argument's type
@@ -380,14 +671,46 @@ fn severity_arg_label(severity: &Severity) -> &'static str {
 }
 
 /// P008: Find new Function() with variable args
+/// Also detects: new global.Function(), new globalThis.Function(),
+/// and const Fn = Function; new Fn() alias patterns.
 fn find_dynamic_function(tree: &tree_sitter::Tree, source: &[u8], findings: &mut Vec<AstFinding>) {
+    // Collect Function aliases: const Fn = Function; const F = globalThis.Function;
+    let mut function_aliases: HashSet<String> = HashSet::new();
+    function_aliases.insert("Function".into());
+
+    let alias_query = Query::new(
+        &tree.language(),
+        r#"
+        (variable_declarator
+          name: (identifier) @alias
+          value: (identifier) @val
+          (#eq? @val "Function"))
+        "#,
+    );
+    if let Ok(query) = alias_query {
+        let alias_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "alias")
+            .unwrap();
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+        while let Some(m) = matches.next() {
+            if let Some(cap) = m.captures.iter().find(|c| c.index as usize == alias_idx) {
+                if let Ok(name) = cap.node.utf8_text(source) {
+                    function_aliases.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    // Query 1: new Function(args) — bare identifier
     let query = Query::new(
         &tree.language(),
         r#"
         (new_expression
           constructor: (identifier) @ctor
-          arguments: (arguments) @args
-          (#eq? @ctor "Function"))
+          arguments: (arguments) @args)
         "#,
     );
 
@@ -413,6 +736,11 @@ fn find_dynamic_function(tree: &tree_sitter::Tree, source: &[u8], findings: &mut
                 continue;
             };
 
+            let ctor_text = ctor_cap.node.utf8_text(source).unwrap_or("");
+            if !function_aliases.contains(ctor_text) {
+                continue;
+            }
+
             let severity = classify_arg_severity(&args_cap.node, source);
             let line = ctor_cap.node.start_position().row + 1;
 
@@ -421,7 +749,57 @@ fn find_dynamic_function(tree: &tree_sitter::Tree, source: &[u8], findings: &mut
                 severity,
                 confidence: Confidence::High,
                 message: format!(
-                    "new Function() with {} argument",
+                    "new {ctor_text}() with {} argument",
+                    severity_arg_label(&severity)
+                ),
+                line,
+            });
+        }
+    }
+
+    // Query 2: new global.Function(args) / new globalThis.Function(args) — member_expression
+    let member_query = Query::new(
+        &tree.language(),
+        r#"
+        (new_expression
+          constructor: (member_expression
+            property: (property_identifier) @prop)
+          arguments: (arguments) @args
+          (#eq? @prop "Function"))
+        "#,
+    );
+
+    if let Ok(query) = member_query {
+        let prop_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "prop")
+            .unwrap();
+        let args_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "args")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let prop_cap = m.captures.iter().find(|c| c.index as usize == prop_idx);
+            let args_cap = m.captures.iter().find(|c| c.index as usize == args_idx);
+            let (Some(prop_cap), Some(args_cap)) = (prop_cap, args_cap) else {
+                continue;
+            };
+
+            let severity = classify_arg_severity(&args_cap.node, source);
+            let line = prop_cap.node.start_position().row + 1;
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P008".into(),
+                severity,
+                confidence: Confidence::High,
+                message: format!(
+                    "new *.Function() with {} argument",
                     severity_arg_label(&severity)
                 ),
                 line,
@@ -506,6 +884,63 @@ fn find_dynamic_require(tree: &tree_sitter::Tree, source: &[u8], findings: &mut 
                 message: format!(
                     "Dynamic require() with {arg_label} argument — module name computed at runtime"
                 ),
+                line,
+            });
+        }
+    }
+
+    // Detect (0, require)(name) — indirect require via comma/sequence expression
+    // This is a common evasion technique: the comma operator returns the last value
+    let indirect_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (parenthesized_expression
+            (sequence_expression
+              (_)
+              (identifier) @fn))
+          arguments: (arguments . (_) @arg)
+          (#eq? @fn "require"))
+        "#,
+    );
+
+    if let Ok(query) = indirect_query {
+        let fn_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "fn")
+            .unwrap();
+        let arg_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "arg")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let fn_cap = m.captures.iter().find(|c| c.index as usize == fn_idx);
+            let arg_cap = m.captures.iter().find(|c| c.index as usize == arg_idx);
+            let (Some(fn_cap), Some(arg_cap)) = (fn_cap, arg_cap) else {
+                continue;
+            };
+
+            let arg_kind = arg_cap.node.kind();
+            let line = fn_cap.node.start_position().row + 1;
+
+            // Any indirect require is suspicious regardless of argument type
+            let severity = if arg_kind == "string" || arg_kind == "string_fragment" {
+                Severity::High // Even static string through indirect require is suspicious
+            } else {
+                Severity::Critical
+            };
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P013".into(),
+                severity,
+                confidence: Confidence::High,
+                message: "Indirect (0, require)() call — evasion of static analysis".into(),
                 line,
             });
         }
@@ -637,6 +1072,439 @@ fn find_deobfuscation_patterns(
                 line: first_line,
             });
         }
+    }
+}
+
+/// Detect Reflect.apply(fn, ...) and Reflect.construct(fn, ...) where fn is dangerous
+/// E.g., Reflect.apply(fs.readFileSync, fs, ['/home/user/.ssh/id_rsa'])
+fn find_dangerous_reflect(tree: &tree_sitter::Tree, source: &[u8], findings: &mut Vec<AstFinding>) {
+    let query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (member_expression
+            object: (identifier) @obj
+            property: (property_identifier) @method)
+          arguments: (arguments . (_) @first_arg)
+          (#eq? @obj "Reflect")
+          (#match? @method "^(apply|construct)$"))
+        "#,
+    );
+
+    if let Ok(query) = query {
+        let method_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "method")
+            .unwrap();
+        let arg_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "first_arg")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let method_cap = m.captures.iter().find(|c| c.index as usize == method_idx);
+            let arg_cap = m.captures.iter().find(|c| c.index as usize == arg_idx);
+            let (Some(method_cap), Some(arg_cap)) = (method_cap, arg_cap) else {
+                continue;
+            };
+
+            // Check if the first argument references dangerous functions
+            let arg_text = arg_cap.node.utf8_text(source).unwrap_or("");
+            let is_dangerous = arg_text.contains("readFileSync")
+                || arg_text.contains("readFile")
+                || arg_text.contains("exec")
+                || arg_text.contains("spawn")
+                || arg_text.contains("writeFile");
+
+            if !is_dangerous {
+                continue;
+            }
+
+            let method_text = method_cap.node.utf8_text(source).unwrap_or("");
+            let line = method_cap.node.start_position().row + 1;
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P001".into(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                message: format!("Reflect.{method_text}() with dangerous function: {arg_text}"),
+                line,
+            });
+        }
+    }
+}
+
+/// Build a const/let/var symbol table: maps variable names to resolved string values.
+/// Handles: `const x = "foo" + "bar"` → x = "foobar"
+/// Handles: `const x = "eval"` → x = "eval"
+fn build_const_table(tree: &tree_sitter::Tree, source: &[u8]) -> HashMap<String, String> {
+    let mut table = HashMap::new();
+
+    // Query: const/let/var declarations with string or binary_expression RHS
+    let decl_query = Query::new(
+        &tree.language(),
+        r#"
+        (variable_declarator
+          name: (identifier) @name
+          value: (_) @value)
+        "#,
+    );
+
+    let Ok(query) = decl_query else {
+        return table;
+    };
+
+    let name_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "name")
+        .unwrap();
+    let value_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "value")
+        .unwrap();
+
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+    while let Some(m) = matches.next() {
+        let name_cap = m.captures.iter().find(|c| c.index as usize == name_idx);
+        let value_cap = m.captures.iter().find(|c| c.index as usize == value_idx);
+        let (Some(name_cap), Some(value_cap)) = (name_cap, value_cap) else {
+            continue;
+        };
+
+        let var_name = name_cap.node.utf8_text(source).unwrap_or("");
+        if var_name.is_empty() {
+            continue;
+        }
+
+        // Try to resolve the RHS to a string literal
+        if let Some(resolved) = resolve_node_to_string(&value_cap.node, source) {
+            table.insert(var_name.to_string(), resolved);
+        }
+    }
+
+    table
+}
+
+/// Resolve a tree-sitter node to a string value (if possible).
+/// Handles: string literals, binary_expression with + operator on strings,
+/// and single-level variable references to the const table.
+fn resolve_node_to_string(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "string" => {
+            // "foo" → extract the string_fragment child
+            let mut child_cursor = node.walk();
+            for child in node.children(&mut child_cursor) {
+                if child.kind() == "string_fragment" {
+                    return child.utf8_text(source).ok().map(|s| s.to_string());
+                }
+            }
+            None
+        }
+        "binary_expression" => {
+            // "foo" + "bar" → concatenate left and right
+            let left = node.child_by_field_name("left")?;
+            let op = node.child_by_field_name("operator")?;
+            let right = node.child_by_field_name("right")?;
+
+            if op.utf8_text(source).ok()? != "+" {
+                return None;
+            }
+
+            let left_val = resolve_node_to_string(&left, source)?;
+            let right_val = resolve_node_to_string(&right, source)?;
+            Some(format!("{left_val}{right_val}"))
+        }
+        "template_string" => {
+            // `foo` (no interpolation) → extract as literal
+            let text = node.utf8_text(source).ok()?;
+            let inner = text.strip_prefix('`')?.strip_suffix('`')?;
+            if inner.contains("${") {
+                return None; // Has interpolation — can't resolve statically
+            }
+            Some(inner.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Dangerous identifiers/method names that const propagation should flag
+const DANGEROUS_RESOLVED_NAMES: &[&str] = &[
+    "eval",
+    "exec",
+    "execSync",
+    "spawn",
+    "spawnSync",
+    "execFile",
+    "execFileSync",
+    "readFileSync",
+    "readFile",
+    "writeFileSync",
+    "writeFile",
+    "Function",
+];
+
+/// Detect bracket-access calls where the key resolves to a dangerous name.
+/// E.g., `const m = "readFileSync"; fs[m](path)` or `globalThis[fn_name](code)`
+fn find_const_propagated_dangers(
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+    const_table: &HashMap<String, String>,
+    findings: &mut Vec<AstFinding>,
+) {
+    // Query: obj[key](...) — subscript_expression as call function
+    let bracket_call_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (subscript_expression
+            object: (_) @obj
+            index: (identifier) @key))
+        "#,
+    );
+
+    if let Ok(query) = bracket_call_query {
+        let obj_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "obj")
+            .unwrap();
+        let key_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "key")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let obj_cap = m.captures.iter().find(|c| c.index as usize == obj_idx);
+            let key_cap = m.captures.iter().find(|c| c.index as usize == key_idx);
+            let (Some(obj_cap), Some(key_cap)) = (obj_cap, key_cap) else {
+                continue;
+            };
+
+            let key_name = key_cap.node.utf8_text(source).unwrap_or("");
+            let resolved = match const_table.get(key_name) {
+                Some(v) => v.as_str(),
+                None => continue,
+            };
+
+            if !DANGEROUS_RESOLVED_NAMES.contains(&resolved) {
+                continue;
+            }
+
+            let obj_text = obj_cap.node.utf8_text(source).unwrap_or("<expr>");
+            let line = obj_cap.node.start_position().row + 1;
+
+            let severity = if resolved == "eval"
+                || resolved == "Function"
+                || resolved.starts_with("exec")
+                || resolved.starts_with("spawn")
+            {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P001".into(),
+                severity,
+                confidence: Confidence::High,
+                message: format!(
+                    "Const propagation: {obj_text}[{key_name}]() resolves to {obj_text}.{resolved}()"
+                ),
+                line,
+            });
+        }
+    }
+
+    // Also detect: obj[string_concat]() where the concat resolves to a dangerous name
+    // E.g., fs["read" + "File" + "Sync"](path) — the concat is inline, not a variable
+    let bracket_concat_query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (subscript_expression
+            object: (_) @obj
+            index: (binary_expression) @expr))
+        "#,
+    );
+
+    if let Ok(query) = bracket_concat_query {
+        let obj_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "obj")
+            .unwrap();
+        let expr_idx = query
+            .capture_names()
+            .iter()
+            .position(|n| *n == "expr")
+            .unwrap();
+
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+        while let Some(m) = matches.next() {
+            let obj_cap = m.captures.iter().find(|c| c.index as usize == obj_idx);
+            let expr_cap = m.captures.iter().find(|c| c.index as usize == expr_idx);
+            let (Some(obj_cap), Some(expr_cap)) = (obj_cap, expr_cap) else {
+                continue;
+            };
+
+            let resolved = match resolve_node_to_string(&expr_cap.node, source) {
+                Some(v) => v,
+                None => continue,
+            };
+
+            if !DANGEROUS_RESOLVED_NAMES.contains(&resolved.as_str()) {
+                continue;
+            }
+
+            let obj_text = obj_cap.node.utf8_text(source).unwrap_or("<expr>");
+            let line = obj_cap.node.start_position().row + 1;
+
+            findings.push(AstFinding {
+                rule_id: "DEPSEC-P001".into(),
+                severity: Severity::High,
+                confidence: Confidence::High,
+                message: format!(
+                    "Const propagation: {obj_text}[...] resolves to {obj_text}.{resolved}()"
+                ),
+                line,
+            });
+        }
+    }
+}
+
+/// Detect standalone eval() calls with non-literal arguments (P001).
+/// The regex P001 is suppressed for AST-analyzed JS files, so the AST must catch eval.
+fn find_eval_calls(tree: &tree_sitter::Tree, source: &[u8], findings: &mut Vec<AstFinding>) {
+    let query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (identifier) @fn
+          arguments: (arguments (_) @arg)
+          (#eq? @fn "eval"))
+        "#,
+    );
+
+    let Ok(query) = query else { return };
+
+    let fn_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "fn")
+        .unwrap();
+    let arg_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "arg")
+        .unwrap();
+
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+    while let Some(m) = matches.next() {
+        let fn_cap = m.captures.iter().find(|c| c.index as usize == fn_idx);
+        let arg_cap = m.captures.iter().find(|c| c.index as usize == arg_idx);
+        let (Some(fn_cap), Some(arg_cap)) = (fn_cap, arg_cap) else {
+            continue;
+        };
+
+        // Skip eval with string literals — those are less suspicious
+        if arg_cap.node.kind() == "string" {
+            continue;
+        }
+
+        let arg_text = arg_cap.node.utf8_text(source).unwrap_or("");
+        let line = fn_cap.node.start_position().row + 1;
+
+        findings.push(AstFinding {
+            rule_id: "DEPSEC-P001".into(),
+            severity: Severity::High,
+            confidence: Confidence::Medium,
+            message: format!("eval() with dynamic argument: eval({arg_text})"),
+            line,
+        });
+    }
+}
+
+/// Detect chained calls like `require('child_process').exec('cmd')` where the
+/// require result isn't assigned to a variable. Catches E14 getter body pattern.
+fn find_chained_require_calls(
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+    findings: &mut Vec<AstFinding>,
+) {
+    // Pattern: require('dangerous_module').method(args)
+    let query = Query::new(
+        &tree.language(),
+        r#"
+        (call_expression
+          function: (member_expression
+            object: (call_expression
+              function: (identifier) @req_fn
+              arguments: (arguments
+                (string (string_fragment) @module)))
+            property: (property_identifier) @method)
+          (#eq? @req_fn "require"))
+        "#,
+    );
+
+    let Ok(query) = query else { return };
+
+    let module_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "module")
+        .unwrap();
+    let method_idx = query
+        .capture_names()
+        .iter()
+        .position(|n| *n == "method")
+        .unwrap();
+
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source);
+
+    while let Some(m) = matches.next() {
+        let module_cap = m.captures.iter().find(|c| c.index as usize == module_idx);
+        let method_cap = m.captures.iter().find(|c| c.index as usize == method_idx);
+        let (Some(module_cap), Some(method_cap)) = (module_cap, method_cap) else {
+            continue;
+        };
+
+        let module_name = module_cap.node.utf8_text(source).unwrap_or("");
+        let method_name = method_cap.node.utf8_text(source).unwrap_or("");
+
+        if !DANGEROUS_MODULES.contains(&module_name) {
+            continue;
+        }
+        if !DANGEROUS_METHODS.contains(&method_name) {
+            continue;
+        }
+
+        let line = module_cap.node.start_position().row + 1;
+
+        findings.push(AstFinding {
+            rule_id: "DEPSEC-P001".into(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            message: format!("Chained call: require('{module_name}').{method_name}()"),
+            line,
+        });
     }
 }
 
@@ -1019,5 +1887,87 @@ mod tests {
             .filter(|f| f.rule_id == "DEPSEC-P013")
             .collect();
         assert!(p013.is_empty(), "Static import() should NOT be flagged");
+    }
+
+    // --- E17: new global.Function() ---
+
+    #[test]
+    fn test_global_function_detected() {
+        let findings = parse_js(
+            r#"
+            const code = "alert(1)";
+            new global.Function(code)();
+        "#,
+        );
+        let p008: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "DEPSEC-P008")
+            .collect();
+        assert_eq!(
+            p008.len(),
+            1,
+            "new global.Function() should be detected as P008"
+        );
+    }
+
+    // --- E18: const Fn = Function; new Fn() ---
+
+    #[test]
+    fn test_function_alias_detected() {
+        let findings = parse_js(
+            r#"
+            const Fn = Function;
+            const code = "alert(1)";
+            new Fn(code)();
+        "#,
+        );
+        let p008: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "DEPSEC-P008")
+            .collect();
+        assert_eq!(
+            p008.len(),
+            1,
+            "const Fn = Function; new Fn() should be detected as P008"
+        );
+    }
+
+    // --- E16: (0, require)(name) ---
+
+    #[test]
+    fn test_indirect_require_detected() {
+        let findings = parse_js(
+            r#"
+            const cp = (0, require)('child_process');
+            cp.exec('whoami');
+        "#,
+        );
+        let p013: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "DEPSEC-P013")
+            .collect();
+        assert_eq!(p013.len(), 1, "(0, require)() should be detected as P013");
+        assert!(p013[0].message.contains("Indirect"));
+    }
+
+    // --- E08: process.mainModule.require() ---
+
+    #[test]
+    fn test_mainmodule_require_detected() {
+        let findings = parse_js(
+            r#"
+            const cp = process.mainModule.require('child_process');
+            cp.exec('whoami');
+        "#,
+        );
+        let p001: Vec<_> = findings
+            .iter()
+            .filter(|f| f.rule_id == "DEPSEC-P001")
+            .collect();
+        assert_eq!(
+            p001.len(),
+            1,
+            "process.mainModule.require('child_process') should track alias and detect exec"
+        );
     }
 }

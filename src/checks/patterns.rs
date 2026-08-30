@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use rayon::prelude::*;
 use regex::Regex;
 use walkdir::WalkDir;
 
@@ -38,7 +39,7 @@ const PATTERN_RULES: &[PatternRule] = &[
         narrative: "Decodes base64/atob data and passes it to eval, exec, or Function. This is the #1 obfuscation pattern in npm malware. Legitimate uses are rare.",
         pattern: r#"(?i)(atob|base64[._\-]?decode|Buffer\.from\([^)]+,\s*['"]base64['"]).*\b(eval|exec|Function|spawn|child_process|require)\b"#,
         severity: Severity::Critical,
-        confidence: Confidence::Medium,
+        confidence: Confidence::High, // Same-line decode→exec is the #1 malware pattern
     },
     PatternRule {
         rule_id: "DEPSEC-P003",
@@ -126,7 +127,7 @@ const PATTERN_RULES: &[PatternRule] = &[
         description: "String.fromCharCode with XOR/bitwise operations — deobfuscation routine",
         suggestion: "Legitimate code rarely combines charCodeAt with XOR — this is a strong obfuscation indicator",
         narrative: "Uses String.fromCharCode combined with XOR or bitwise operations to decode hidden strings at runtime. This is the primary obfuscation technique in npm malware like the axios/plain-crypto-js attack.",
-        pattern: r"String\.fromCharCode\s*\(.*[\^]",
+        pattern: r"String\.fromCharCode\s*\(.*[\^+\-]",
         severity: Severity::High,
         confidence: Confidence::Medium,
     },
@@ -172,6 +173,7 @@ const PATTERN_RULES: &[PatternRule] = &[
     },
 ];
 
+#[cfg(test)]
 const BINARY_EXTENSIONS: &[&str] = &[
     ".node", ".so", ".dll", ".dylib", ".wasm", ".exe", ".bin", ".png", ".jpg", ".jpeg", ".gif",
     ".bmp", ".ico", ".svg", ".ttf", ".woff", ".woff2", ".eot", ".zip", ".tar", ".gz", ".bz2",
@@ -179,22 +181,39 @@ const BINARY_EXTENSIONS: &[&str] = &[
 ];
 
 /// Extensions that produce false positives — metadata/declarations, not executable code
+#[cfg(test)]
 const SKIP_EXTENSIONS: &[&str] = &[
     ".map",         // source maps — stringified source, never executed
     ".d.ts",        // TypeScript declarations — type definitions only
     ".d.mts",       // module declaration files
     ".d.cts",       // CommonJS declaration files
     ".tsbuildinfo", // TypeScript build cache — hashes/metadata, never executable
+    ".min.js",      // minified bundles — legitimate compressed code, not malware
+    ".min.mjs",     // minified ES modules
+    ".min.cjs",     // minified CommonJS
+    ".bundle.js",   // pre-bundled code
 ];
 
 /// Directory names inside dep dirs that should be skipped entirely.
 /// NOTE: test/tests/spec are NOT skipped — malicious packages can hide payloads there.
 const SKIP_DIR_NAMES: &[&str] = &[
-    ".vite",       // Vite prebundled cache — duplicates of node_modules packages
-    ".svelte-kit", // SvelteKit generated output — duplicates of source files
+    ".vite",         // Vite prebundled cache — duplicates of node_modules packages
+    ".svelte-kit",   // SvelteKit generated output — duplicates of source files
+    ".cache",        // Build caches (babel, eslint, etc.)
+    "__pycache__",   // Python bytecode cache
+    ".mypy_cache",   // mypy type checker cache
+    ".pytest_cache", // pytest cache
+    ".tox",          // tox test runner
+    "@types",        // TypeScript type declarations — never contain malicious code
+    "typings",       // Legacy TypeScript typings
+    ".turbo",        // Turborepo cache
+    ".next",         // Next.js build output
+    ".nuxt",         // Nuxt.js build output
+    "coverage",      // Test coverage reports
 ];
 
 /// Non-code files inside dep dirs that should be skipped
+#[cfg(test)]
 const SKIP_FILENAMES: &[&str] = &[
     "README.md",
     "readme.md",
@@ -214,6 +233,268 @@ const DEP_DIRS: &[&str] = &[
 ];
 
 const MAX_FILE_SIZE: u64 = 500_000; // 500KB
+
+/// Collect files to scan using lockfile package entries (fast path).
+/// Instead of walking the entire dep tree, walks each package directory shallowly.
+fn collect_files_from_lockfile(
+    root: &Path,
+    packages: &[crate::scan_cache::LockPackage],
+    extra_skip_dirs: &[String],
+) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for pkg in packages {
+        let pkg_dir = match &pkg.dir_path {
+            Some(dp) => root.join(dp),
+            None => continue, // No dir_path (e.g., Cargo registry) — skip
+        };
+        if !pkg_dir.exists() {
+            continue;
+        }
+
+        for entry in WalkDir::new(&pkg_dir)
+            .follow_links(false)
+            .max_depth(3) // Shallow: package root + src/lib/dist
+            .into_iter()
+            .filter_entry(|e| {
+                if e.file_type().is_dir() {
+                    let name = e.file_name().to_str().unwrap_or("");
+                    return !should_skip_dir(name) && !extra_skip_dirs.iter().any(|d| d == name);
+                }
+                let name = e.file_name().to_str().unwrap_or("");
+                is_scannable_file(name)
+            })
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            files.push(entry.into_path());
+        }
+    }
+    files
+}
+
+/// Collect files to scan using full WalkDir (fallback when no lockfile exists).
+fn collect_files_walkdir(root: &Path, extra_skip_dirs: &[String]) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for dep_dir_name in DEP_DIRS {
+        let dep_dir = root.join(dep_dir_name);
+        if dep_dir.exists() {
+            files.extend(collect_files_walkdir_single(&dep_dir, extra_skip_dirs));
+        }
+    }
+    files
+}
+
+/// Walk a single dependency directory for scannable files.
+fn collect_files_walkdir_single(
+    dep_dir: &Path,
+    extra_skip_dirs: &[String],
+) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let skip = extra_skip_dirs.to_vec();
+    for entry in WalkDir::new(dep_dir)
+        .follow_links(false)
+        .max_depth(7)
+        .into_iter()
+        .filter_entry(move |e| {
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_str().unwrap_or("");
+                return !should_skip_dir(name) && !skip.iter().any(|d| d == name);
+            }
+            let name = e.file_name().to_str().unwrap_or("");
+            is_scannable_file(name)
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        files.push(entry.into_path());
+    }
+    files
+}
+
+/// Scan a single file for pattern matches. Returns None if the file can't be read.
+/// Designed to be called from rayon par_iter — each thread has its own AstAnalyzer.
+fn scan_single_file(
+    path: &Path,
+    root: &Path,
+    compiled: &[(&PatternRule, Regex)],
+    ignored_rules: &[&str],
+    ast_analyzer: &mut AstAnalyzer,
+) -> Option<Vec<Finding>> {
+    let is_large = path
+        .metadata()
+        .map(|m| m.len() > MAX_FILE_SIZE)
+        .unwrap_or(false);
+
+    let is_minified = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".min.js") || n.ends_with(".min.mjs"));
+
+    let content = if is_large {
+        let bytes = std::fs::read(path).ok()?;
+        let head_len = 50_000.min(bytes.len());
+        let tail_start = bytes.len().saturating_sub(50_000);
+        let mut sample = bytes[..head_len].to_vec();
+        if tail_start > head_len {
+            sample.extend_from_slice(&bytes[tail_start..]);
+        }
+        String::from_utf8_lossy(&sample).to_string()
+    } else {
+        std::fs::read_to_string(path).ok()?
+    };
+
+    let rel_path = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .to_string();
+
+    let mut findings = Vec::new();
+
+    // AST analysis
+    let lang = crate::ast::detect_language(path);
+    let needs_ast = lang.is_some()
+        && match lang {
+            Some(crate::ast::Lang::JavaScript | crate::ast::Lang::TypeScript) => {
+                content.contains("child_process")
+                    || content.contains("shelljs")
+                    || content.contains("execa")
+                    || content.contains("cross-spawn")
+                    || content.contains("new Function")
+                    || content.contains("require(")
+                    || content.contains("import(")
+                    || content.contains("fromCharCode")
+                    || content.contains("unlinkSync")
+                    || content.contains("rmSync")
+            }
+            Some(crate::ast::Lang::Python) => {
+                content.contains("subprocess")
+                    || content.contains("os.system")
+                    || content.contains("os.popen")
+                    || content.contains("eval(")
+                    || content.contains("exec(")
+                    || content.contains("__import__")
+                    || content.contains("pickle")
+            }
+            Some(crate::ast::Lang::Ruby) => {
+                content.contains("eval")
+                    || content.contains("system")
+                    || content.contains("exec")
+                    || content.contains("`")
+                    || content.contains("send(")
+                    || content.contains("open(")
+                    || content.contains("require(")
+            }
+            Some(crate::ast::Lang::Rust) => {
+                content.contains("Command")
+                    || content.contains("unsafe")
+                    || content.contains("extern")
+                    || content.contains("include_bytes")
+                    || content.contains("include_str")
+            }
+            _ => false,
+        };
+
+    let ast_handled = if needs_ast {
+        let ast_findings = ast_analyzer.analyze(path, &content);
+        let pkg = extract_package_name(&rel_path);
+        for af in &ast_findings {
+            let suggestion = match af.rule_id.as_str() {
+                "DEPSEC-P001" => "Verify commands are static or properly escaped — safe for build tools, suspicious for runtime libraries",
+                "DEPSEC-P008" => "Expected for template engines — verify template inputs are properly escaped",
+                "DEPSEC-P013" => "Dynamic require() is almost never legitimate in dependencies — this is a strong malware indicator",
+                "DEPSEC-P014" => "Legitimate code rarely combines charCodeAt with XOR — this is a strong obfuscation indicator",
+                "DEPSEC-P020" => "eval()/exec()/compile() execute arbitrary code — verify input is trusted",
+                "DEPSEC-P021" => "subprocess with shell=True allows command injection — use shell=False with arg list",
+                "DEPSEC-P022" => "os.system()/os.popen() execute shell commands — use subprocess with shell=False",
+                "DEPSEC-P023" => "__import__() with variable arg enables dynamic module loading — strong malware indicator",
+                "DEPSEC-P024" => "Never deserialize untrusted pickle data — pickle.loads executes arbitrary code",
+                "DEPSEC-P030" => "eval/instance_eval execute arbitrary code — verify input is trusted",
+                "DEPSEC-P031" => "Shell execution detected — verify commands are static, not user-controlled",
+                "DEPSEC-P032" => "Dynamic dispatch via send/public_send — verify method name is not attacker-controlled",
+                "DEPSEC-P033" => "Dynamic require with variable arg — verify loaded module path is trusted",
+                "DEPSEC-P034" => "open(\"|\") spawns a shell command — avoid with untrusted input",
+                "DEPSEC-P040" => "Command::new() spawns a process — verify command is static, not attacker-controlled",
+                "DEPSEC-P041" => "unsafe block bypasses Rust memory safety — review for memory corruption risks",
+                "DEPSEC-P042" => "FFI boundary — memory safety not guaranteed across extern calls",
+                "DEPSEC-P043" => "Embeds file contents at compile time — verify included files are trusted",
+                _ => "Review this dependency for suspicious behavior",
+            };
+            findings.push(
+                Finding::new(af.rule_id.clone(), af.severity, af.message.clone())
+                    .with_file(&rel_path, af.line)
+                    .with_confidence(af.confidence)
+                    .with_suggestion(suggestion)
+                    .with_package(pkg.clone()),
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    let has_dangerous_exec_module = DANGEROUS_EXEC_MODULES.iter().any(|m| content.contains(m));
+
+    // Regex patterns
+    for (line_num, raw_line) in content.lines().enumerate() {
+        let normalized = normalize_confusables(raw_line);
+        let line = &resolve_string_concat(&normalized);
+        for (rule, re) in compiled {
+            // Skip JS-only regex rules on non-JS files (Python/Ruby/Rust)
+            if is_js_only_rule(rule.rule_id) && !is_js_or_ts(path) {
+                continue;
+            }
+
+            // Suppress regex when AST already handled the same class of finding (all languages)
+            if ast_handled && is_ast_rule_for_lang(rule.rule_id, lang) {
+                continue;
+            }
+
+            if rule.rule_id == "DEPSEC-P001" && is_js_or_ts(path) && !has_dangerous_exec_module {
+                let trimmed = line.trim();
+                if !trimmed.contains("eval") {
+                    continue;
+                }
+            }
+
+            if re.is_match(line) {
+                if rule.rule_id == "DEPSEC-P006" && !is_install_script(path, line) {
+                    continue;
+                }
+
+                let snippet = truncate_line(line, 80);
+                findings.push(
+                    Finding::new(
+                        rule.rule_id,
+                        rule.severity,
+                        format!("{}: {snippet}", rule.description),
+                    )
+                    .with_file(&rel_path, line_num + 1)
+                    .with_confidence(rule.confidence)
+                    .with_suggestion(rule.suggestion)
+                    .with_package(extract_package_name(&rel_path)),
+                );
+            }
+        }
+    }
+
+    // Entropy check (skip minified)
+    if !is_minified && !ignored_rules.contains(&"DEPSEC-P007") {
+        check_entropy(&content, &rel_path, &mut findings);
+    }
+
+    // Cross-line decode+exec check
+    if !ignored_rules.contains(&"DEPSEC-P002") {
+        let already_has_p002 = findings
+            .iter()
+            .any(|f| f.rule_id == "DEPSEC-P002" && f.file.as_deref() == Some(&rel_path));
+        if !already_has_p002 {
+            check_cross_line_decode_exec(&content, &rel_path, &mut findings);
+        }
+    }
+
+    Some(findings)
+}
 
 pub struct PatternsCheck;
 
@@ -240,176 +521,105 @@ impl Check for PatternsCheck {
             .collect();
 
         let mut findings = Vec::new();
-        let mut scanned_files = 0;
         let mut pass_messages = Vec::new();
-        let mut ast_analyzer = AstAnalyzer::new();
 
-        // Scan dependency directories
-        for dep_dir_name in DEP_DIRS {
-            let dep_dir = ctx.root.join(dep_dir_name);
-            if !dep_dir.exists() {
-                continue;
-            }
+        // Lock file-based caching: only scan new/changed packages
+        let lock_packages = crate::scan_cache::parse_lockfile(ctx.root);
+        let has_lockfile = !lock_packages.is_empty();
+        let cache = crate::scan_cache::ScanCache::load(ctx.root);
+        let packages_to_scan = cache.packages_to_scan(&lock_packages);
 
-            let extra_skip_dirs = &ctx.config.patterns.skip_dirs;
-            for entry in WalkDir::new(&dep_dir)
-                .follow_links(false) // Security: don't follow symlinks out of project
-                .max_depth(10) // Avoid pathological nesting in node_modules
-                .into_iter()
-                .filter_entry(|e| {
-                    let name = e.file_name().to_str().unwrap_or("");
-                    !should_skip_dir(name) && !extra_skip_dirs.iter().any(|d| d == name)
+        if has_lockfile && packages_to_scan.is_empty() && !cache.scanned.is_empty() {
+            pass_messages.push("All packages cached — no changes since last scan".into());
+            return Ok(CheckResult::new(
+                self.name().to_string(),
+                findings,
+                10.0,
+                pass_messages,
+            ));
+        }
+
+        // Collect files to scan: lockfile-driven (fast) or WalkDir fallback (slow)
+        let mut files_to_scan = if has_lockfile && !packages_to_scan.is_empty() {
+            // FAST PATH: iterate only packages that need scanning, shallow walk each
+            collect_files_from_lockfile(ctx.root, &packages_to_scan, &ctx.config.patterns.skip_dirs)
+        } else if has_lockfile {
+            // First scan with lockfile: scan all packages but use lockfile for enumeration
+            collect_files_from_lockfile(ctx.root, &lock_packages, &ctx.config.patterns.skip_dirs)
+        } else {
+            // FALLBACK: no lockfile — full WalkDir (old behavior)
+            collect_files_walkdir(ctx.root, &ctx.config.patterns.skip_dirs)
+        };
+
+        // Also scan dep dirs NOT covered by lockfile packages (multi-ecosystem support).
+        // E.g., if we have npm lockfile but project also has .venv or vendor/, walk those too.
+        if has_lockfile {
+            let covered_dirs: std::collections::HashSet<String> = lock_packages
+                .iter()
+                .filter_map(|p| {
+                    p.dir_path.as_ref().and_then(|dp| {
+                        // Extract top-level dep dir from dir_path (e.g., "node_modules/foo" → "node_modules")
+                        dp.split('/').next().map(|s| s.to_string())
+                    })
                 })
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_type().is_file())
-            {
-                let path = entry.path();
-
-                // Skip binary files by extension
-                if is_binary_ext(path) {
-                    continue;
-                }
-
-                // Skip metadata/declaration files that produce false positives
-                if is_skip_ext(path) {
-                    continue;
-                }
-
-                // Skip non-code files (READMEs, CHANGELOGs, LICENSEs)
-                if is_skip_filename(path) {
-                    continue;
-                }
-
-                // Skip large files
-                if let Ok(meta) = path.metadata() {
-                    if meta.len() > MAX_FILE_SIZE {
-                        continue;
-                    }
-                }
-
-                // Skip minified JS for entropy check
-                let is_minified = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.ends_with(".min.js") || n.ends_with(".min.mjs"))
-                    .unwrap_or(false);
-
-                let content = match std::fs::read_to_string(path) {
-                    Ok(c) => c,
-                    Err(_) => continue, // Skip unreadable files
-                };
-
-                scanned_files += 1;
-                let rel_path = path
-                    .strip_prefix(ctx.root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .to_string();
-
-                // AST analysis for JS/TS files — handles P001, P008, P013, P014 with High confidence
-                // Parse with tree-sitter if the file mentions dangerous modules, patterns,
-                // or signals that need structural analysis (dynamic require, deobfuscation).
-                let needs_ast = AstAnalyzer::can_analyze(path)
-                    && (content.contains("child_process")
-                        || content.contains("shelljs")
-                        || content.contains("execa")
-                        || content.contains("cross-spawn")
-                        || content.contains("new Function")
-                        || content.contains("require(")   // P013: dynamic require
-                        || content.contains("fromCharCode") // P014: deobfuscation
-                        || content.contains("unlinkSync")  // P015: anti-forensic
-                        || content.contains("rmSync")); // P015: anti-forensic
-
-                let ast_handled = if needs_ast {
-                    let ast_findings = ast_analyzer.analyze(path, &content);
-                    let pkg = extract_package_name(&rel_path);
-                    for af in &ast_findings {
-                        let suggestion = match af.rule_id.as_str() {
-                            "DEPSEC-P001" => "Verify commands are static or properly escaped — safe for build tools, suspicious for runtime libraries",
-                            "DEPSEC-P008" => "Expected for template engines — verify template inputs are properly escaped",
-                            "DEPSEC-P013" => "Dynamic require() is almost never legitimate in dependencies — this is a strong malware indicator",
-                            "DEPSEC-P014" => "Legitimate code rarely combines charCodeAt with XOR — this is a strong obfuscation indicator",
-                            _ => "Review this dependency for suspicious behavior",
-                        };
-                        findings.push(
-                            Finding::new(af.rule_id.clone(), af.severity, af.message.clone())
-                                .with_file(&rel_path, af.line)
-                                .with_confidence(af.confidence)
-                                .with_suggestion(suggestion)
-                                .with_package(pkg.clone()),
-                        );
-                    }
-                    true
-                } else {
-                    false
-                };
-
-                // Pre-compute whether this file has any dangerous exec module
-                // for P001 gating — if a JS/TS file doesn't mention child_process etc.,
-                // regex.exec()/db.exec() are always benign, skip P001 entirely.
-                let has_dangerous_exec_module =
-                    DANGEROUS_EXEC_MODULES.iter().any(|m| content.contains(m));
-
-                // Regex patterns — skip AST-handled rules for JS/TS files
-                for (line_num, line) in content.lines().enumerate() {
-                    for (rule, re) in &compiled {
-                        // If AST analyzed this file, skip P001 and P008 (AST handles them)
-                        if ast_handled && is_ast_rule(rule.rule_id) {
-                            continue;
-                        }
-
-                        // P001 (eval/exec): For JS/TS files without dangerous modules,
-                        // skip exec() matching — regex.exec(), db.exec() are benign.
-                        // eval() is NOT gated: it's always suspicious in any context.
-                        if rule.rule_id == "DEPSEC-P001"
-                            && is_js_or_ts(path)
-                            && !has_dangerous_exec_module
-                        {
-                            // Only skip if this particular match is exec(), not eval()
-                            let trimmed = line.trim();
-                            if !trimmed.contains("eval") {
-                                continue;
-                            }
-                        }
-
-                        if re.is_match(line) {
-                            // Special handling for P006: only flag in package.json scripts
-                            if rule.rule_id == "DEPSEC-P006" && !is_install_script(path, line) {
-                                continue;
-                            }
-
-                            let snippet = truncate_line(line, 80);
-                            findings.push(
-                                Finding::new(
-                                    rule.rule_id,
-                                    rule.severity,
-                                    format!("{}: {snippet}", rule.description),
-                                )
-                                .with_file(&rel_path, line_num + 1)
-                                .with_confidence(rule.confidence)
-                                .with_suggestion(rule.suggestion)
-                                .with_package(extract_package_name(&rel_path)),
-                            );
-                        }
-                    }
-                }
-
-                // DEPSEC-P007: High-entropy strings (skip minified files)
-                if !is_minified && !ignored_rules.contains(&"DEPSEC-P007") {
-                    check_entropy(&content, &rel_path, &mut findings);
-                }
-
-                // DEPSEC-P002 cross-line: base64 decode + exec/require in same file
-                if !ignored_rules.contains(&"DEPSEC-P002") {
-                    let already_has_p002 = findings.iter().any(|f| {
-                        f.rule_id == "DEPSEC-P002" && f.file.as_deref() == Some(&rel_path)
-                    });
-                    if !already_has_p002 {
-                        check_cross_line_decode_exec(&content, &rel_path, &mut findings);
+                .collect();
+            for dep_dir_name in DEP_DIRS {
+                if !covered_dirs.contains(*dep_dir_name) {
+                    let dep_dir = ctx.root.join(dep_dir_name);
+                    if dep_dir.exists() {
+                        let extra =
+                            collect_files_walkdir_single(&dep_dir, &ctx.config.patterns.skip_dirs);
+                        files_to_scan.extend(extra);
                     }
                 }
             }
         }
+
+        if !files_to_scan.is_empty() && has_lockfile {
+            let total = if packages_to_scan.is_empty() {
+                lock_packages.len()
+            } else {
+                packages_to_scan.len()
+            };
+            pass_messages.push(format!(
+                "Lockfile-driven scan: {total} package{} to scan",
+                if total == 1 { "" } else { "s" }
+            ));
+        }
+
+        // Scan collected files in parallel using rayon
+        let (par_findings, par_count): (Vec<Vec<Finding>>, Vec<usize>) = files_to_scan
+            .par_iter()
+            .fold(
+                || (Vec::new(), Vec::new(), AstAnalyzer::new()),
+                |(mut all_findings, mut all_counts, mut ast_analyzer), path| {
+                    if let Some(file_findings) = scan_single_file(
+                        path,
+                        ctx.root,
+                        &compiled,
+                        &ignored_rules,
+                        &mut ast_analyzer,
+                    ) {
+                        all_counts.push(1);
+                        all_findings.push(file_findings);
+                    }
+                    (all_findings, all_counts, ast_analyzer)
+                },
+            )
+            .map(|(findings, counts, _)| (findings, counts))
+            .reduce(
+                || (Vec::new(), Vec::new()),
+                |(mut a_f, mut a_c), (b_f, b_c)| {
+                    a_f.extend(b_f);
+                    a_c.extend(b_c);
+                    (a_f, a_c)
+                },
+            );
+
+        for file_findings in par_findings {
+            findings.extend(file_findings);
+        }
+        let scanned_files: usize = par_count.iter().sum();
 
         // DEPSEC-P009: Python .pth file persistence
         if !ignored_rules.contains(&"DEPSEC-P009") {
@@ -424,6 +634,11 @@ impl Check for PatternsCheck {
         // DEPSEC-P016: Dependency package.json install scripts
         if !ignored_rules.contains(&"DEPSEC-P016") {
             check_dep_install_scripts(ctx.root, &mut findings);
+        }
+
+        // DEPSEC-P025: WebAssembly binary presence in packages
+        if !ignored_rules.contains(&"DEPSEC-P025") {
+            check_wasm_presence(ctx.root, &lock_packages, &mut findings);
         }
 
         // Signal combination: escalate findings when multiple weak signals co-occur
@@ -520,11 +735,108 @@ fn extract_package_name(rel_path: &str) -> Option<String> {
     None
 }
 
+/// Normalize common unicode confusable characters to their ASCII equivalents.
+/// Catches homoglyph attacks where Cyrillic/Greek letters visually identical to
+/// Latin characters are used to evade regex-based detection (e.g., evаl with
+/// Cyrillic 'а' instead of Latin 'a').
+fn normalize_confusables(line: &str) -> String {
+    if line.is_ascii() {
+        return line.to_string(); // Fast path: no confusables possible
+    }
+    line.chars()
+        .map(|c| match c {
+            // Cyrillic → Latin (most common confusables in malware)
+            '\u{0430}' => 'a', // а
+            '\u{0435}' => 'e', // е
+            '\u{043E}' => 'o', // о
+            '\u{0440}' => 'p', // р
+            '\u{0441}' => 'c', // с
+            '\u{0443}' => 'y', // у (maps to y, not u — visual match)
+            '\u{0445}' => 'x', // х
+            '\u{0410}' => 'A', // А
+            '\u{0412}' => 'B', // В
+            '\u{0415}' => 'E', // Е
+            '\u{041A}' => 'K', // К
+            '\u{041C}' => 'M', // М
+            '\u{041D}' => 'H', // Н
+            '\u{041E}' => 'O', // О
+            '\u{0420}' => 'P', // Р
+            '\u{0421}' => 'C', // С
+            '\u{0422}' => 'T', // Т
+            '\u{0425}' => 'X', // Х
+            // Greek → Latin
+            '\u{03B1}' => 'a', // α (alpha)
+            '\u{03BF}' => 'o', // ο (omicron)
+            '\u{03C1}' => 'p', // ρ (rho)
+            _ => c,
+        })
+        .collect()
+}
+
+/// Resolve obvious string concatenation in a line.
+/// Collapses `"a" + "b"` and `'a' + 'b'` into `"ab"` / `'ab'` so regex patterns
+/// can match the assembled string. Catches evasion techniques like:
+/// - `fs["read" + "File" + "Sync"]` → `fs["readFileSync"]`
+/// - `globalThis["ev" + "al"]` → `globalThis["eval"]`
+fn resolve_string_concat(line: &str) -> String {
+    if !line.contains("\" + \"") && !line.contains("' + '") {
+        return line.to_string(); // Fast path: no string concatenation
+    }
+
+    // Replace "X" + "Y" → "XY" (double quotes)
+    let mut result = line.to_string();
+    while result.contains("\" + \"") {
+        result = result.replace("\" + \"", "");
+    }
+    // Replace 'X' + 'Y' → 'XY' (single quotes)
+    while result.contains("' + '") {
+        result = result.replace("' + '", "");
+    }
+    result
+}
+
 /// Rules that are handled by the AST engine when the file is JS/TS
 fn is_ast_rule(rule_id: &str) -> bool {
     // P014 is NOT included: AST detects dense fromCharCode (3+ calls),
     // while regex detects individual fromCharCode+XOR patterns. Complementary.
     matches!(rule_id, "DEPSEC-P001" | "DEPSEC-P008" | "DEPSEC-P013")
+}
+
+/// Language-aware AST suppression: when AST already analyzed a file, suppress
+/// the regex rules that overlap with AST findings for that language.
+fn is_ast_rule_for_lang(rule_id: &str, lang: Option<crate::ast::Lang>) -> bool {
+    match lang {
+        Some(crate::ast::Lang::JavaScript | crate::ast::Lang::TypeScript) => is_ast_rule(rule_id),
+        Some(crate::ast::Lang::Python) => {
+            // P001 (eval/exec) overlaps with P020/P021/P022 AST findings
+            matches!(rule_id, "DEPSEC-P001")
+        }
+        Some(crate::ast::Lang::Ruby) => {
+            // P001 (eval/exec) overlaps with P030/P031 AST findings
+            matches!(rule_id, "DEPSEC-P001")
+        }
+        Some(crate::ast::Lang::Rust) => {
+            // P001 (eval/exec) is not relevant to Rust
+            matches!(rule_id, "DEPSEC-P001")
+        }
+        _ => false,
+    }
+}
+
+/// Rules that are JS/TS-specific and should never fire on Python/Ruby/Rust files.
+/// These use JS-only APIs (process.env, require(), new Function, String.fromCharCode, etc.)
+fn is_js_only_rule(rule_id: &str) -> bool {
+    matches!(
+        rule_id,
+        "DEPSEC-P008"  // new Function() — JS only
+            | "DEPSEC-P011" // process.env serialization — JS only (Python uses os.environ)
+            | "DEPSEC-P013" // require() dynamic — JS/Node only
+            | "DEPSEC-P014" // String.fromCharCode — JS only
+            | "DEPSEC-P015" // unlinkSync/rmSync — Node.js only
+            | "DEPSEC-P017" // _0x hex obfuscation, while(!![])) — JS obfuscator patterns
+            | "DEPSEC-P018" // process.binding — Node.js internal
+            | "DEPSEC-P019" // vm.runInThisContext — Node.js vm module
+    )
 }
 
 /// Check if a file is JavaScript or TypeScript (for P001 gating)
@@ -540,6 +852,68 @@ fn is_js_or_ts(path: &Path) -> bool {
 /// Without these, exec() calls are benign (regex.exec, db.exec, cursor.exec).
 const DANGEROUS_EXEC_MODULES: &[&str] = &["child_process", "shelljs", "execa", "cross-spawn"];
 
+/// Fast pre-filter for the WalkDir: only let through files worth scanning.
+/// This runs on every file entry in the walker, so it must be fast (no I/O).
+fn is_scannable_file(name: &str) -> bool {
+    // Must have an extension we care about
+    let ext = match name.rsplit('.').next() {
+        Some(e) => e,
+        None => return false,
+    };
+
+    // Code extensions we scan
+    let is_code = matches!(
+        ext,
+        "js" | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "tsx"
+            | "py"
+            | "pyw"
+            | "rb"
+            | "rake"
+            | "gemspec"
+            | "rs"
+            | "sh"
+            | "pth"
+            | "json"
+    );
+    if !is_code {
+        return false;
+    }
+
+    // Skip known non-useful code files
+    if name.ends_with(".min.js")
+        || name.ends_with(".min.mjs")
+        || name.ends_with(".min.cjs")
+        || name.ends_with(".bundle.js")
+        || name.ends_with(".d.ts")
+        || name.ends_with(".d.mts")
+        || name.ends_with(".d.cts")
+        || name.ends_with(".tsbuildinfo")
+        || name.ends_with(".map")
+    {
+        return false;
+    }
+
+    // Skip known non-useful filenames
+    !matches!(
+        name,
+        "README.md"
+            | "readme.md"
+            | "CHANGELOG.md"
+            | "changelog.md"
+            | "HISTORY.md"
+            | "LICENSE"
+            | "LICENSE.md"
+            | "license"
+    )
+}
+
+#[cfg(test)]
 fn is_binary_ext(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => {
@@ -552,6 +926,7 @@ fn is_binary_ext(path: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn is_skip_ext(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     // Check compound extensions like .d.ts, .d.ts.map
@@ -562,6 +937,7 @@ fn should_skip_dir(name: &str) -> bool {
     SKIP_DIR_NAMES.contains(&name)
 }
 
+#[cfg(test)]
 fn is_skip_filename(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     SKIP_FILENAMES.contains(&name)
@@ -578,14 +954,26 @@ fn is_install_script(path: &Path, _line: &str) -> bool {
 }
 
 fn check_entropy(content: &str, file: &str, findings: &mut Vec<Finding>) {
+    // Skip .json files — structured data, not executable code
+    if file.ends_with(".json") {
+        return;
+    }
+
+    let mut hit_count = 0;
+
     for (line_num, line) in content.lines().enumerate() {
-        // Look for long strings (> 200 chars of non-whitespace)
+        // Look for long strings (> 300 chars of non-whitespace)
         for word in line.split_whitespace() {
             // Strip quotes
             let word = word.trim_matches(|c: char| c == '"' || c == '\'' || c == '`');
-            if word.len() > 200 {
+            if word.len() > 300 {
                 let entropy = shannon_entropy(word);
                 if entropy > 4.5 {
+                    hit_count += 1;
+                    // Skip files with >5 hits — likely a data file, not code
+                    if hit_count > 5 {
+                        return;
+                    }
                     findings.push(
                         Finding::new("DEPSEC-P007", Severity::Medium, format!(
                             "High-entropy string detected ({:.1} bits/char, {} chars)",
@@ -605,6 +993,239 @@ fn check_entropy(content: &str, file: &str, findings: &mut Vec<Finding>) {
 
 fn shannon_entropy(s: &str) -> f64 {
     crate::utils::shannon_entropy(s)
+}
+
+/// DEPSEC-P025: Detect WebAssembly binary presence in dependency packages.
+/// WASM in npm packages is unusual and often malicious (CrowdStrike: 75% of WASM in the wild is malicious).
+/// No other supply chain scanner inspects WASM contents — detecting presence alone is valuable.
+fn check_wasm_presence(
+    root: &Path,
+    lock_packages: &[crate::scan_cache::LockPackage],
+    findings: &mut Vec<Finding>,
+) {
+    // Collect directories to walk: lockfile package dirs (fast) or full dep dirs (fallback)
+    let dirs_to_walk: Vec<std::path::PathBuf> = if !lock_packages.is_empty() {
+        lock_packages
+            .iter()
+            .filter_map(|pkg| pkg.dir_path.as_ref().map(|dp| root.join(dp)))
+            .filter(|p| p.exists())
+            .collect()
+    } else {
+        DEP_DIRS
+            .iter()
+            .map(|d| root.join(d))
+            .filter(|p| p.exists())
+            .collect()
+    };
+
+    let max_depth = if lock_packages.is_empty() { 10 } else { 5 };
+
+    for dir in &dirs_to_walk {
+        for entry in WalkDir::new(dir)
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+            if ext == "wasm" {
+                let rel_path = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                let pkg = extract_package_name(&rel_path);
+
+                // Phase B: Parse WASM imports for capability analysis
+                let imports = parse_wasm_imports(path);
+                let severity = if !imports.is_empty() {
+                    wasm_import_severity(&imports)
+                } else {
+                    Severity::High
+                };
+
+                let import_summary = if !imports.is_empty() {
+                    format!(
+                        " — imports: {}",
+                        imports
+                            .iter()
+                            .map(|(m, n)| format!("{m}.{n}"))
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    String::new()
+                };
+
+                findings.push(
+                    Finding::new(
+                        "DEPSEC-P025",
+                        severity,
+                        format!(
+                            "WebAssembly binary detected: {}{}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("unknown.wasm"),
+                            import_summary
+                        ),
+                    )
+                    .with_file(&rel_path, 0)
+                    .with_confidence(Confidence::Medium)
+                    .with_suggestion(
+                        "WASM binaries in dependencies are unusual — verify this is expected and not a hidden payload",
+                    )
+                    .with_package(pkg),
+                );
+            }
+        }
+    }
+}
+
+/// Parse WASM binary imports (module, name) pairs.
+/// WASM binary format: magic(4) + version(4) + sections.
+/// Import section (id=2) contains module+name+type for each import.
+fn parse_wasm_imports(path: &Path) -> Vec<(String, String)> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return vec![],
+    };
+
+    // Validate WASM magic + version
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
+        return vec![];
+    }
+
+    let mut imports = Vec::new();
+    let mut pos = 8; // Skip magic + version
+
+    while pos < bytes.len() {
+        let section_id = bytes[pos];
+        pos += 1;
+
+        let (section_size, bytes_read) = read_leb128(&bytes[pos..]);
+        pos += bytes_read;
+
+        if section_id == 2 {
+            // Import section
+            let section_end = pos + section_size as usize;
+            let (num_imports, bytes_read) = read_leb128(&bytes[pos..]);
+            pos += bytes_read;
+
+            for _ in 0..num_imports {
+                if pos >= section_end {
+                    break;
+                }
+                // module name
+                let (mod_len, br) = read_leb128(&bytes[pos..]);
+                pos += br;
+                let mod_name = std::str::from_utf8(&bytes[pos..pos + mod_len as usize])
+                    .unwrap_or("")
+                    .to_string();
+                pos += mod_len as usize;
+
+                // import name
+                let (name_len, br) = read_leb128(&bytes[pos..]);
+                pos += br;
+                let import_name = std::str::from_utf8(&bytes[pos..pos + name_len as usize])
+                    .unwrap_or("")
+                    .to_string();
+                pos += name_len as usize;
+
+                // import type (1 byte kind + varying payload) — skip it
+                if pos < section_end {
+                    let kind = bytes[pos];
+                    pos += 1;
+                    match kind {
+                        0x00 => {
+                            let (_, br) = read_leb128(&bytes[pos..]);
+                            pos += br;
+                        } // func
+                        0x01 => pos += 4, // table: element_type(1) + limits(1+leb+leb)
+                        0x02 => {
+                            // memory: limits
+                            let flags = bytes.get(pos).copied().unwrap_or(0);
+                            pos += 1;
+                            let (_, br) = read_leb128(&bytes[pos..]);
+                            pos += br;
+                            if flags & 1 != 0 {
+                                let (_, br) = read_leb128(&bytes[pos..]);
+                                pos += br;
+                            }
+                        }
+                        0x03 => pos += 2, // global: valtype(1) + mut(1)
+                        _ => break,       // Unknown — stop parsing
+                    }
+                }
+
+                if !mod_name.is_empty() && !import_name.is_empty() {
+                    imports.push((mod_name, import_name));
+                }
+            }
+            break; // Found import section — done
+        }
+
+        // Skip this section
+        pos += section_size as usize;
+    }
+
+    imports
+}
+
+/// Read a LEB128 unsigned integer. Returns (value, bytes_consumed).
+fn read_leb128(bytes: &[u8]) -> (u64, usize) {
+    let mut result: u64 = 0;
+    let mut shift = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        result |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return (result, i + 1);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return (result, i + 1);
+        }
+    }
+    (result, bytes.len())
+}
+
+/// High-risk WASM import patterns
+const WASM_DANGEROUS_IMPORTS: &[&str] = &[
+    "fd_write",
+    "fd_read",
+    "sock_open",
+    "sock_send",
+    "sock_recv",
+    "environ_get",
+    "environ_sizes_get",
+    "proc_exit",
+    "path_open",
+    "args_get",
+];
+
+/// Assess severity based on WASM imports.
+/// Network + filesystem = Critical, filesystem alone = High, other = Medium
+fn wasm_import_severity(imports: &[(String, String)]) -> Severity {
+    let has_network = imports
+        .iter()
+        .any(|(_, n)| n.contains("sock_") || n.contains("http"));
+    let has_fs = imports
+        .iter()
+        .any(|(_, n)| n.contains("fd_") || n.contains("path_open"));
+    let has_env = imports.iter().any(|(_, n)| n.contains("environ"));
+    let has_dangerous = imports
+        .iter()
+        .any(|(_, n)| WASM_DANGEROUS_IMPORTS.contains(&n.as_str()));
+
+    if has_network && (has_fs || has_env) {
+        Severity::Critical
+    } else if has_dangerous {
+        Severity::High
+    } else {
+        Severity::Medium
+    }
 }
 
 /// DEPSEC-P009: Scan Python site-packages for .pth files with executable code
@@ -906,11 +1527,12 @@ fn check_cross_line_decode_exec(content: &str, file: &str, findings: &mut Vec<Fi
 
 /// Signal combination: escalate findings when multiple weak signals co-occur in the same file.
 /// e.g., dynamic require + obfuscation = definitely malicious.
-fn apply_signal_combination(findings: &mut [Finding]) {
+fn apply_signal_combination(findings: &mut Vec<Finding>) {
     use std::collections::{HashMap, HashSet};
 
-    // Group rule IDs by file
+    // Group rule IDs by file AND by package
     let mut rules_by_file: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut rules_by_package: HashMap<String, HashSet<String>> = HashMap::new();
     for f in findings.iter() {
         if let Some(file) = &f.file {
             rules_by_file
@@ -918,9 +1540,15 @@ fn apply_signal_combination(findings: &mut [Finding]) {
                 .or_default()
                 .insert(f.rule_id.clone());
         }
+        if let Some(pkg) = &f.package {
+            rules_by_package
+                .entry(pkg.clone())
+                .or_default()
+                .insert(f.rule_id.clone());
+        }
     }
 
-    // Escalation rules
+    // File-level escalation rules (existing)
     for (file, rules) in &rules_by_file {
         let has_dynamic_require = rules.contains("DEPSEC-P013");
         let has_obfuscation = rules.contains("DEPSEC-P014")
@@ -950,6 +1578,97 @@ fn apply_signal_combination(findings: &mut [Finding]) {
             }
         }
     }
+
+    // Package-level cross-file escalation (new)
+    // Detects attack patterns split across multiple files within a package
+    let mut new_findings = Vec::new();
+    for (pkg, rules) in &rules_by_package {
+        let has_credential = rules.contains("DEPSEC-P004");
+        let has_network = rules.contains("DEPSEC-P003")
+            || rules.contains("DEPSEC-P006")
+            || rules.contains("DEPSEC-P010")
+            || rules.contains("DEPSEC-P011");
+        let has_exec = rules.contains("DEPSEC-P001") || rules.contains("DEPSEC-P008");
+        let has_obfuscation = rules.contains("DEPSEC-P014")
+            || rules.contains("DEPSEC-P017")
+            || rules.contains("DEPSEC-P007");
+        let has_dynamic = rules.contains("DEPSEC-P013");
+
+        // Cross-file exfiltration: credential read + network call in different files
+        if has_credential && (has_network || has_exec) {
+            // Only fire if signals are in DIFFERENT files (same-file already handled by file-level rules)
+            let cred_files: HashSet<_> = findings
+                .iter()
+                .filter(|f| f.package.as_deref() == Some(pkg) && f.rule_id == "DEPSEC-P004")
+                .filter_map(|f| f.file.clone())
+                .collect();
+            let net_files: HashSet<_> = findings
+                .iter()
+                .filter(|f| {
+                    f.package.as_deref() == Some(pkg)
+                        && (f.rule_id == "DEPSEC-P003"
+                            || f.rule_id == "DEPSEC-P006"
+                            || f.rule_id == "DEPSEC-P001")
+                })
+                .filter_map(|f| f.file.clone())
+                .collect();
+
+            if cred_files.intersection(&net_files).next().is_none() && !net_files.is_empty() {
+                new_findings.push(
+                    Finding::new(
+                        "DEPSEC-COMBO-001",
+                        Severity::Critical,
+                        format!(
+                            "Cross-file exfiltration pattern: credential read + network/exec in separate files within {pkg}"
+                        ),
+                    )
+                    .with_confidence(Confidence::High)
+                    .with_suggestion(
+                        "This package reads credentials in one file and has network/exec capability in another — likely data exfiltration",
+                    )
+                    .with_package(Some(pkg.clone())),
+                );
+            }
+        }
+
+        // Cross-file dropper: code execution + obfuscation in different files
+        if has_exec && has_obfuscation {
+            new_findings.push(
+                Finding::new(
+                    "DEPSEC-COMBO-002",
+                    Severity::Critical,
+                    format!(
+                        "Cross-file dropper pattern: code execution + obfuscation in separate files within {pkg}"
+                    ),
+                )
+                .with_confidence(Confidence::Medium)
+                .with_suggestion(
+                    "This package has obfuscated code in one file and shell/code execution in another — review manually",
+                )
+                .with_package(Some(pkg.clone())),
+            );
+        }
+
+        // Cross-file dynamic loader: dynamic require + obfuscation across files
+        if has_dynamic && has_obfuscation {
+            new_findings.push(
+                Finding::new(
+                    "DEPSEC-COMBO-003",
+                    Severity::High,
+                    format!(
+                        "Cross-file obfuscated loader: dynamic require + obfuscation in separate files within {pkg}"
+                    ),
+                )
+                .with_confidence(Confidence::Medium)
+                .with_suggestion(
+                    "Dynamic module loading combined with obfuscation across files — common in staged malware",
+                )
+                .with_package(Some(pkg.clone())),
+            );
+        }
+    }
+
+    findings.extend(new_findings);
 }
 
 fn truncate_line(line: &str, max: usize) -> String {

@@ -255,18 +255,43 @@ pub fn run_install_guard(
                     }
                 }
 
+                let network_summary = NetworkSummary {
+                    expected: observations
+                        .expected
+                        .iter()
+                        .map(|c| format!("{}:{}", c.remote_host, c.remote_port))
+                        .collect(),
+                    unexpected: observations
+                        .unexpected
+                        .iter()
+                        .map(|c| format!("{}:{}", c.remote_host, c.remote_port))
+                        .collect(),
+                    critical: observations
+                        .critical
+                        .iter()
+                        .map(|c| format!("{}:{}", c.remote_host, c.remote_port))
+                        .collect(),
+                };
+
+                // Post-install static scan: check newly installed packages
+                let scan_findings = post_install_scan(root, json_output, is_install && !has_issues);
+                let has_scan_issues = !scan_findings.is_empty();
+
                 return Ok(InstallGuardResult {
                     command: command_str,
-                    exit_code: if has_issues {
+                    exit_code: if has_issues || has_scan_issues {
                         1
                     } else {
                         status.code().unwrap_or(-1)
                     },
-                    has_issues,
+                    has_issues: has_issues || has_scan_issues,
                     unexpected_connections: observations.unexpected.len(),
                     critical_connections: observations.critical.len(),
-                    file_alerts: observations.file_alerts.len() + canary_accessed.len(),
-                    write_violations: observations.write_violations.len(),
+                    file_alerts: real_file_alerts.len(),
+                    write_violations: real_write_violations.len(),
+                    verdict: Some(verdict),
+                    canary_access: canary_evidence,
+                    network: Some(network_summary),
                 });
             }
             Err(e) => {
@@ -327,19 +352,97 @@ pub fn run_install_guard(
         }
     }
 
+    // Post-install static scan: check newly installed packages
+    let scan_findings = post_install_scan(root, json_output, is_install && !has_issues);
+    let has_scan_issues = !scan_findings.is_empty();
+
     Ok(InstallGuardResult {
         command: command_str,
-        exit_code: if has_issues {
+        exit_code: if has_issues || has_scan_issues {
             1
         } else {
             monitor_result.exit_code
         },
-        has_issues,
+        has_issues: has_issues || has_scan_issues,
         unexpected_connections: monitor_result.unexpected.len(),
         critical_connections: monitor_result.critical.len(),
         file_alerts: monitor_result.file_alerts.len(),
         write_violations: monitor_result.write_violations.len(),
+        verdict: None,
+        canary_access: vec![],
+        network: None,
     })
+}
+
+/// Post-install static scan: check newly installed/changed packages for malicious patterns.
+/// Uses the lockfile-driven scanner + cache to scan only the delta (new/changed packages).
+/// Returns high-confidence findings that should block.
+fn post_install_scan(
+    root: &std::path::Path,
+    json_output: bool,
+    should_scan: bool,
+) -> Vec<crate::checks::Finding> {
+    if !should_scan {
+        return vec![];
+    }
+
+    // Use the scan cache to find delta packages
+    let lock_packages = crate::scan_cache::parse_lockfile(root);
+    if lock_packages.is_empty() {
+        return vec![];
+    }
+
+    let cache = crate::scan_cache::ScanCache::load(root);
+    let to_scan = cache.packages_to_scan(&lock_packages);
+    if to_scan.is_empty() {
+        // All cached — nothing new installed
+        crate::scan_cache::update_cache(root);
+        return vec![];
+    }
+
+    // Run a quick patterns scan on the delta
+    let config = crate::config::load_config(root);
+    let ctx = crate::checks::ScanContext {
+        root,
+        config: &config,
+    };
+
+    let check = crate::checks::patterns::PatternsCheck;
+    let result = match crate::checks::Check::run(&check, &ctx) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::scan_cache::update_cache(root);
+            return vec![];
+        }
+    };
+
+    // Filter to high-confidence, high-severity findings only
+    let critical_findings: Vec<_> = result
+        .findings
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.severity,
+                crate::checks::Severity::Critical | crate::checks::Severity::High
+            ) && matches!(f.confidence, Some(crate::checks::Confidence::High))
+        })
+        .collect();
+
+    if !critical_findings.is_empty() && !json_output {
+        eprintln!(
+            "\x1b[1m[depsec protect]\x1b[0m \x1b[31m⚠ Static scan found {} high-confidence issue{}\x1b[0m",
+            critical_findings.len(),
+            if critical_findings.len() == 1 { "" } else { "s" }
+        );
+        for f in &critical_findings {
+            eprintln!("    \x1b[31m✗\x1b[0m {}", f.message);
+        }
+    }
+
+    // Update cache after scan
+    crate::scan_cache::update_cache(root);
+
+    critical_findings
 }
 
 /// Check if any canary token files were tampered with by the sandboxed process.
@@ -363,6 +466,22 @@ pub struct InstallGuardResult {
     pub critical_connections: usize,
     pub file_alerts: usize,
     pub write_violations: usize,
+    /// Kill chain verdict (only set when sandbox path is taken)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::evidence::KillChainVerdict>,
+    /// Canary tokens that were accessed/tampered
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub canary_access: Vec<crate::evidence::CanaryAccess>,
+    /// Network observations from the monitor
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkSummary>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct NetworkSummary {
+    pub expected: Vec<String>,
+    pub unexpected: Vec<String>,
+    pub critical: Vec<String>,
 }
 
 /// Detect if the command is a package install (not just any command)
