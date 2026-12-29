@@ -31,6 +31,7 @@ mod shellhook;
 mod spinner;
 mod triage;
 mod triage_cache;
+mod triage_prefilter;
 mod tui;
 mod utils;
 mod watchdog;
@@ -95,9 +96,12 @@ enum Commands {
         /// Show what would be sent to LLM
         #[arg(long)]
         triage_dry_run: bool,
-        /// Skip LLM triage even if API key is available
+        /// Skip d1 triage even if DEPSEC_OPENROUTER_API_KEY is set
         #[arg(long)]
         no_triage: bool,
+        /// Deprecated: d1 is now the only triage model (accepted for compatibility)
+        #[arg(long, value_name = "NAME")]
+        triage_prefilter: Option<String>,
         /// Only check staged files (for pre-commit hook)
         #[arg(long)]
         staged: bool,
@@ -197,8 +201,24 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         dry_run: bool,
-        #[arg(long, default_value = "5.0")]
+        /// Max d1 spend in USD
+        #[arg(long, default_value = "0.05")]
         budget: f64,
+    },
+
+    /// Compare the d1 prefilter against the LLM on real findings (paid; see docs/triage-prefilter.md)
+    TriageEval {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Maximum findings to evaluate
+        #[arg(long, default_value = "200")]
+        limit: usize,
+        /// Write per-finding results as JSON to this file
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Ground-truth label for every finding in this corpus: tp (malware) or fp (benign)
+        #[arg(long, value_parser = ["tp", "fp"])]
+        label: String,
     },
 
     /// Manage detection rules
@@ -368,6 +388,7 @@ fn main() -> ExitCode {
             triage,
             triage_dry_run,
             no_triage,
+            triage_prefilter,
             staged,
         } => {
             // --staged mode: check staged files for secrets (pre-commit hook)
@@ -400,6 +421,7 @@ fn main() -> ExitCode {
                     triage,
                     triage_dry_run,
                     no_triage,
+                    triage_prefilter: triage_prefilter.as_deref(),
                     color,
                     full,
                 },
@@ -501,6 +523,24 @@ fn main() -> ExitCode {
                 Err(e) => return e,
             };
             commands::audit_cmd::run(&package, &root, dry_run, color, budget)
+        }
+
+        Commands::TriageEval {
+            path,
+            limit,
+            out,
+            label,
+        } => {
+            let root = match canonicalize_or_exit(&path) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let label = if label == "tp" {
+                commands::triage_eval::Label::Tp
+            } else {
+                commands::triage_eval::Label::Fp
+            };
+            commands::triage_eval::run(&root, limit, label, out.as_deref())
         }
 
         Commands::Rules { action } => match action {

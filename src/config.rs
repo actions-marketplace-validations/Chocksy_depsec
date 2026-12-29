@@ -111,24 +111,69 @@ impl ScoringConfig {
 pub struct TriageConfig {
     /// Environment variable name holding the API key
     pub api_key_env: String,
-    /// Model to use for triage (OpenRouter model ID)
-    pub model: String,
     /// Maximum findings to triage per scan
     pub max_findings: usize,
     /// Timeout per API call in seconds
     pub timeout_seconds: u64,
     /// Cache TTL in days
     pub cache_ttl_days: u32,
+    /// First-pass prefilter: "" (off, default) or "d1" (Liquid d1 via OpenRouter)
+    pub prefilter: String,
+    /// OpenRouter model ID for the prefilter
+    pub prefilter_model: String,
+    /// Prefilter may auto-mark FP only at or above this confidence
+    pub prefilter_fp_threshold: f64,
+    /// Lines of code sent to the prefilter on each side of the flagged line
+    pub prefilter_snippet_lines: usize,
+    /// Extra rule-ID prefixes that always skip the prefilter (additive to built-ins)
+    pub prefilter_always_llm: Vec<String>,
+    /// Allow falling back to the generic OPENROUTER_API_KEY when the
+    /// dedicated key env is unset. Off by default so depsec never silently
+    /// spends another app's key. Also enabled by DEPSEC_ALLOW_SHARED_OPENROUTER_KEY=1.
+    pub allow_shared_key: bool,
+}
+
+/// Default env var for depsec's own OpenRouter key.
+pub const DEPSEC_KEY_ENV: &str = "DEPSEC_OPENROUTER_API_KEY";
+
+/// Resolve the OpenRouter API key for triage. Uses `api_key_env` (default
+/// DEPSEC_OPENROUTER_API_KEY). Falls back to OPENROUTER_API_KEY only with an
+/// explicit opt-in. Returns Err with a human-readable reason otherwise.
+pub fn resolve_api_key(config: &TriageConfig) -> Result<String, String> {
+    if let Ok(k) = std::env::var(&config.api_key_env) {
+        if !k.is_empty() {
+            return Ok(k);
+        }
+    }
+    let opt_in = config.allow_shared_key
+        || std::env::var("DEPSEC_ALLOW_SHARED_OPENROUTER_KEY").as_deref() == Ok("1");
+    if opt_in && config.api_key_env != "OPENROUTER_API_KEY" {
+        if let Ok(k) = std::env::var("OPENROUTER_API_KEY") {
+            if !k.is_empty() {
+                return Ok(k);
+            }
+        }
+    }
+    Err(format!(
+        "{} is not set. depsec does not fall back to OPENROUTER_API_KEY unless you opt in \
+         (triage.allow_shared_key = true or DEPSEC_ALLOW_SHARED_OPENROUTER_KEY=1).",
+        config.api_key_env
+    ))
 }
 
 impl Default for TriageConfig {
     fn default() -> Self {
         Self {
-            api_key_env: "OPENROUTER_API_KEY".into(),
-            model: "anthropic/claude-sonnet-4-6".into(),
+            api_key_env: DEPSEC_KEY_ENV.into(),
             max_findings: 50,
             timeout_seconds: 60,
             cache_ttl_days: 30,
+            prefilter: String::new(),
+            prefilter_model: "liquid/d1-ultra".into(),
+            prefilter_fp_threshold: 0.95,
+            prefilter_snippet_lines: 3,
+            prefilter_always_llm: vec![],
+            allow_shared_key: false,
         }
     }
 }
@@ -399,8 +444,8 @@ skip_dirs = ["custom-cache"]
     #[test]
     fn test_default_triage_config() {
         let config = TriageConfig::default();
-        assert_eq!(config.api_key_env, "OPENROUTER_API_KEY");
-        assert_eq!(config.model, "anthropic/claude-sonnet-4-6");
+        assert_eq!(config.api_key_env, "DEPSEC_OPENROUTER_API_KEY");
+        assert!(!config.allow_shared_key);
         assert_eq!(config.max_findings, 50);
         assert_eq!(config.timeout_seconds, 60);
         assert_eq!(config.cache_ttl_days, 30);
@@ -428,7 +473,7 @@ cache_ttl_days = 7
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.triage.api_key_env, "MY_KEY");
-        assert_eq!(config.triage.model, "gpt-4o");
+        // Legacy `model` key (old Sonnet tier) is accepted and ignored.
         assert_eq!(config.triage.max_findings, 10);
     }
 
@@ -521,5 +566,27 @@ watch_paths = ["~/.npmrc"]
         assert!(config.install.attestation);
         assert_eq!(config.install.sandbox, "docker");
         assert_eq!(config.install.watch_paths, vec!["~/.npmrc"]);
+    }
+
+    #[test]
+    fn test_parse_prefilter_config() {
+        let cfg: Config = toml::from_str(
+            r#"
+[triage]
+prefilter = "d1"
+prefilter_fp_threshold = 0.98
+prefilter_snippet_lines = 5
+prefilter_always_llm = ["DEPSEC-P003"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.triage.prefilter, "d1");
+        assert_eq!(cfg.triage.prefilter_model, "liquid/d1-ultra");
+        assert_eq!(cfg.triage.prefilter_fp_threshold, 0.98);
+        assert_eq!(cfg.triage.prefilter_snippet_lines, 5);
+        assert_eq!(cfg.triage.prefilter_always_llm, vec!["DEPSEC-P003"]);
+        let d = TriageConfig::default();
+        assert!(d.prefilter.is_empty(), "prefilter must be off by default");
+        assert_eq!(d.prefilter_fp_threshold, 0.95);
     }
 }
